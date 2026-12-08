@@ -23,13 +23,15 @@ WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "1"))
 pytestmark = pytest.mark.skipif(WORLD_SIZE not in (2, 4, 8), reason="requires PCP2/4/8")
 
 
-@pytest.mark.parametrize("ordinary_v2", [False, True, "match_sharded"])
+@pytest.mark.parametrize("ordinary_v2", [False, True, "match_sharded", "bf16"])
 @torch.inference_mode()
 def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypatch, ordinary_v2):
     topk, minimum = 2048, 131073
+    bf16 = ordinary_v2 == "bf16"
     rank, local_rank = int(os.environ["RANK"]), int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_rank)
-    assert enable_custom_op()
+    if not bf16:
+        assert enable_custom_op()
     init_distributed_environment(
         world_size=WORLD_SIZE, rank=rank, local_rank=local_rank, distributed_init_method="env://", backend="hccl"
     )
@@ -55,10 +57,12 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
         width = (max(max(lengths) for _, lengths, _ in scenarios) + block - 1) // block
         rng = torch.Generator().manual_seed(24)
         keys_cpu = torch.randint(-4, 5, (3 * width, block, 1, dim), dtype=torch.int8, generator=rng)
+        if bf16:
+            keys_cpu = keys_cpu.bfloat16()
         cache = keys_cpu.npu()
-        kscale = torch.ones(cache.shape[:3] + (1,), device="npu", dtype=torch.float16)
-        q = torch.zeros(tokens, heads, dim, device="npu", dtype=torch.int8)
-        w = torch.ones(tokens, heads, device="npu", dtype=torch.float16)
+        kscale = None if bf16 else torch.ones(cache.shape[:3] + (1,), device="npu", dtype=torch.float16)
+        q = torch.zeros(tokens, heads, dim, device="npu", dtype=cache.dtype)
+        w = torch.ones(tokens, heads, device="npu", dtype=torch.bfloat16 if bf16 else torch.float16)
         scale = torch.ones_like(w)
         local_table = torch.zeros(tokens, width, dtype=torch.int32, device="npu")
         local_lens = torch.zeros(tokens, dtype=torch.int32, device="npu")
@@ -79,6 +83,13 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
             query = torch.randint(-3, 4, (n, heads, dim), generator=rng, dtype=torch.int8)
             weights = torch.randint(-3, 4, (n, heads), generator=rng).half()
             scales = torch.exp2(-torch.randint(0, 4, (n, heads), generator=rng).float()).half()
+            if bf16:
+                # Keep scores exactly representable in BF16 so the test checks
+                # the selected score set independently of native tie ordering.
+                query[..., 8:] = 0
+                weights[:, 0] = 1
+                weights[:, 1:] = 0
+                scales.fill_(1)
             if local:
                 q[: len(local)].copy_(query[local])
                 w[: len(local)].copy_(weights[local])
@@ -109,6 +120,13 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
             return inputs, local, query, weights, scales, pages, context
 
         def forward(inputs):
+            if bf16:
+                if inputs is not None:
+                    return pcp_indexer.run_pcp_indexer_bf16(q, w, cache, inputs, topk)
+                return DeviceOperator.indexer_select_bf16(
+                    q, cache, w, local_lens, topk=topk, query_ends=offsets[1:], block_table=local_table
+                )
+            assert kscale is not None
             if inputs is None:
                 if ordinary_v2:
                     full_scan = pcp_indexer.UnshardedIndexerV2Inputs(
@@ -162,26 +180,33 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
             graph, result = graphs[replay_slots]
             graph.replay()
             result_cpu = result.cpu()
+            replays = [result_cpu]
             if replay_slots == 2:
                 # Refill the full-capacity graph with exactly the same inputs.
                 context.indexer_plan = pcp_indexer.PCPIndexerPlan(selected, capacity, True)
                 pcp_indexer.build_pcp_indexer_metadata(common, context, 0, block, graph_buffers)
                 full_graph, full_result = graphs[capacity]
                 full_graph.replay()
-                torch.testing.assert_close(full_result.cpu(), result_cpu)
-            for row, req in enumerate(local):
-                length = lengths[req]
-                page_ids = pages[req, : (length + block - 1) // block].long()
-                keys = keys_cpu[page_ids].view(-1, dim)[:length].float()
-                scores = ((query[req].float() @ keys.T).relu() * (scales[req] * weights[req]).float()[:, None]).sum(0)
-                ids = result_cpu[row, 0].long()
-                ids = ids[ids >= 0]
-                assert ids.numel() == ids.unique().numel() == min(topk, length)
-                assert (ids < length).all()
-                # The ordinary and V2 operators may choose different boundary ties.
-                torch.testing.assert_close(scores[ids].sort(descending=True).values, scores.topk(ids.numel()).values)
-            if inputs is not None:
-                assert (result_cpu[len(local) :] == -1).all()
+                if bf16:
+                    replays.append(full_result.cpu())
+                else:
+                    torch.testing.assert_close(full_result.cpu(), result_cpu)
+            for result_cpu in replays:
+                for row, req in enumerate(local):
+                    length = lengths[req]
+                    page_ids = pages[req, : (length + block - 1) // block].long()
+                    keys = keys_cpu[page_ids].view(-1, dim)[:length].float()
+                    weighted = (scales[req] * weights[req]).float()[:, None]
+                    scores = ((query[req].float() @ keys.T).relu() * weighted).sum(0)
+                    ids = result_cpu[row, 0].long()
+                    ids = ids[ids >= 0]
+                    assert ids.numel() == ids.unique().numel() == min(topk, length)
+                    assert (ids < length).all()
+                    # Kernel layouts can choose different IDs at a tied cutoff.
+                    actual_scores = scores[ids].sort(descending=True).values
+                    torch.testing.assert_close(actual_scores, scores.topk(ids.numel()).values)
+                if inputs is not None:
+                    assert (result_cpu[len(local) :] == -1).all()
     finally:
         group.destroy()
         destroy_distributed_environment()

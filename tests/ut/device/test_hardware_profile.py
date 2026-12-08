@@ -78,6 +78,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
         HardwareCapability.NATIVE_INT8_SPARSE,
+        HardwareCapability.NATIVE_BF16_PCP_INDEXER,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.RMS_NORM_DYNAMIC_QUANT,

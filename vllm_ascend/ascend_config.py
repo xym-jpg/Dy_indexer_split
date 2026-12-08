@@ -1549,7 +1549,10 @@ class AscendConfig:
         return any(layer_id in layer_ids for layer_id in ids)
 
     def _validate_pcp_indexer_sharding(self, vc: VllmConfig) -> None:
+        import torch
         from vllm.triton_utils import HAS_TRITON
+
+        from vllm_ascend.utils import model_uses_sfa_sparse
 
         parallel = vc.parallel_config
         if (
@@ -1558,13 +1561,23 @@ class AscendConfig:
             or not parallel.pcp_shard_decode_requests
         ):
             raise ValueError("PCP indexer sharding requires PCP > 1, DCP = 1 and pcp_shard_decode_requests")
-        if not HAS_TRITON:
-            raise ValueError("PCP indexer sharding requires Triton")
-        self._validate_v2_indexer_decode(vc)
+        if vc.attention_config.indexer_kv_dtype == "int8":
+            if not HAS_TRITON:
+                raise ValueError("INT8 PCP indexer sharding requires Triton")
+            self._validate_v2_indexer_decode(vc)
+            return
+        if (
+            vc.attention_config.indexer_kv_dtype not in ("auto", "bf16")
+            or vc.model_config.dtype != torch.bfloat16
+            or not model_uses_sfa_sparse(vc.model_config)
+            or not get_current_hardware_profile().supports(HardwareCapability.NATIVE_BF16_PCP_INDEXER)
+        ):
+            raise ValueError("PCP indexer sharding requires A3 INT8 or native BF16 SFA indexer layers")
+        if self.enable_indexer_v2_unsharded:
+            raise ValueError("Native BF16 PCP must use the ordinary BF16 indexer for unsharded scans")
+        self._validate_indexer_decode_execution(vc)
 
     def _validate_v2_indexer_decode(self, vc: VllmConfig) -> None:
-        from vllm.config import CUDAGraphMode
-
         if vc.parallel_config.decode_context_parallel_size != 1:
             raise ValueError("The ordinary V2 full scan requires DCP = 1")
         if (
@@ -1575,13 +1588,20 @@ class AscendConfig:
             raise ValueError("The V2 decode indexer requires A3 INT8 SFA indexer layers")
         if self._sparse_li_layer_filter_enabled and not self._sparse_li_c8_layer_ids:
             raise ValueError("No C8 indexer layers in the checkpoint quantization description")
+        self._validate_indexer_decode_execution(vc)
+
+    def _validate_indexer_decode_execution(self, vc: VllmConfig) -> None:
+        from vllm.config import CUDAGraphMode
+
         if vc.speculative_config is not None or self.sparse_kv_offload_config.enabled:
-            raise ValueError("The V2 decode indexer is incompatible with speculative decoding and sparse KV offload")
+            raise ValueError(
+                "PCP indexer sharding and the V2 scan are incompatible with speculative decoding and sparse KV offload"
+            )
         if not vc.model_config.enforce_eager and vc.compilation_config.cudagraph_mode not in (
             CUDAGraphMode.NONE,
             CUDAGraphMode.FULL_DECODE_ONLY,
         ):
-            raise ValueError("The V2 decode indexer supports eager execution and FULL_DECODE_ONLY")
+            raise ValueError("PCP indexer sharding and the V2 scan support eager execution and FULL_DECODE_ONLY")
 
     def is_sparse_li_c8_layer(self, layer_name: str | None) -> bool:
         return self._is_sparse_li_layer(

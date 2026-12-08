@@ -111,9 +111,29 @@ def score_batch(query, weights, scales, cache, metadata, topk):
     return indices, scores
 
 
-@pytest.mark.parametrize("world", [2, 4])
+def native_bf16_topk_reference(query, key, weights, key_lens, *, topk, query_ends=None, block_table=None):
+    assert query.dtype == key.dtype == torch.bfloat16
+    assert weights.dtype == torch.float32
+    if block_table is not None:
+        ends = [0, *query_ends.tolist()]
+        visible = torch.zeros(query.shape[0], 1, dtype=torch.int32)
+        for req, (start, end) in enumerate(zip(ends, ends[1:])):
+            visible[start:end, 0] = (key_lens[req] - torch.arange(end - start - 1, -1, -1)).clamp_min(0)
+        metadata = SimpleNamespace(query_start_loc=torch.tensor(ends), visible_lengths=visible, block_table=block_table)
+        return score_batch(query, weights, torch.ones_like(weights), key.squeeze(2), metadata, topk)[0]
+
+    indices = torch.full((query.shape[0], 1, 1, topk), -1, dtype=torch.int32)
+    for batch, length in enumerate(key_lens.tolist()):
+        w = weights[batch, 0]
+        selected, _ = score_row(query[batch, 0], w, torch.ones_like(w), key[batch], torch.arange(length), length, topk)
+        indices[batch, 0, 0, : selected.numel()] = selected
+    return indices
+
+
+@pytest.mark.parametrize("bf16", [False, True], ids=["int8", "bf16"])
+@pytest.mark.parametrize("world", [2, 4, 8])
 @pytest.mark.parametrize("full_graph", [False, True])
-def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monkeypatch, world, full_graph):
+def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monkeypatch, world, full_graph, bf16):
     # Both collectives exchange the actual tensors emitted by every participant.
     # Keep one model bucket across steps while changing owners, lengths and physical pages.
     # Simulate both collectives with real per-rank packets. Single-card replay
@@ -128,11 +148,14 @@ def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monke
     )
     rank_local = threading.local()
     monkeypatch.setattr(pcp_indexer, "get_pcp_group", lambda: rank_local.group)
+    monkeypatch.setattr(pcp_indexer.DeviceOperator, "indexer_select_bf16", native_bf16_topk_reference)
     barrier = threading.Barrier(world, timeout=15)
     packets = [None] * world
     tokens, block, topk, heads, dim = 5, 4, 5, 2, 4
     generator = torch.Generator().manual_seed(193)
     cache = torch.randint(-3, 4, (24, block, dim), generator=generator, dtype=torch.int8)
+    if bf16:
+        cache = cache.bfloat16()
     storage = [{} for _ in range(world)]
     scenarios = [
         ([0, 1, 0], [7, 12, 1], [1, 1, 1], (0,)),
@@ -151,6 +174,11 @@ def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monke
         q[:, 0, :2] = torch.tensor([-128, 127], dtype=torch.int8)
         w[:, 0] = -0.0
         scale[:, 0] = 0.333251953125
+        if bf16:
+            q = q.bfloat16()
+            w = w.float()
+            w[:, 1] += 0.3349609375
+            scale = torch.ones_like(w)
         rows_by_rank = [[i for i, owner in enumerate(owners) if owner == r] for r in range(world)]
         restore = torch.empty(offsets[-1], dtype=torch.int32)
         for r, reqs in enumerate(rows_by_rank):
@@ -169,7 +197,8 @@ def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monke
 
         def run_rank(rank):
             def all_gather(packet, dim):
-                assert packet.numel() == slots * topk * 2
+                assert packet.numel() == slots * topk * (1 if bf16 else 2)
+                assert packet.dtype == torch.int32
                 packets[rank] = packet
                 barrier.wait()
                 gathered = torch.cat(packets, dim=dim)
@@ -178,7 +207,7 @@ def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monke
 
             def all_reduce(packet):
                 assert packet.dtype == torch.int8
-                assert packet.shape == (slots, heads * (dim + 4))
+                assert packet.shape == (slots, heads * ((2 if bf16 else 1) * dim + 4))
                 for slot in range(slots):
                     if slot >= len(selected) or owners[selected[slot]] != rank:
                         assert (packet[slot] == 0).all()
@@ -229,14 +258,17 @@ def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monke
                     return torch.cat((x, x.new_zeros((tokens - actual, *x.shape[1:]))))
 
                 local_q, local_w, local_scale = (pad(x) for x in (local_q, local_w, local_scale))
-            nq, nw, ns = pcp_indexer.prepare_pcp_indexer_queries(local_q, local_w, local_scale, layout)
-            for s, req in enumerate(selected):
-                native_row = layout.shared_row[s]
-                torch.testing.assert_close(nq[native_row], q[offsets[req]])
-                torch.testing.assert_close(nw[native_row].view(torch.int16), w[offsets[req]].view(torch.int16))
-                torch.testing.assert_close(ns[native_row].view(torch.int16), scale[offsets[req]].view(torch.int16))
-            ids, scores = score_batch(nq, nw, ns, cache, layout, topk)
-            result = pcp_indexer.finish_pcp_indexer_topk(ids, scores, layout, local_q.shape[0])
+            if bf16:
+                result = pcp_indexer.run_pcp_indexer_bf16(local_q, local_w, cache.unsqueeze(2), inputs, topk)
+            else:
+                nq, nw, ns = pcp_indexer.prepare_pcp_indexer_queries(local_q, local_w, local_scale, layout)
+                for s, req in enumerate(selected):
+                    native_row = layout.shared_row[s]
+                    torch.testing.assert_close(nq[native_row], q[offsets[req]])
+                    torch.testing.assert_close(nw[native_row].view(torch.int16), w[offsets[req]].view(torch.int16))
+                    torch.testing.assert_close(ns[native_row].view(torch.int16), scale[offsets[req]].view(torch.int16))
+                ids, scores = score_batch(nq, nw, ns, cache, layout, topk)
+                result = pcp_indexer.finish_pcp_indexer_topk(ids, scores, layout, local_q.shape[0])
             for row, global_row in enumerate(local_rows):
                 req = int(np.searchsorted(offsets, global_row, side="right") - 1)
                 visible = lengths[req] - (offsets[req + 1] - global_row - 1)

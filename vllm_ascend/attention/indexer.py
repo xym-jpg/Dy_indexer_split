@@ -43,6 +43,7 @@ from vllm_ascend.attention.context_parallel.pcp_indexer import (
     build_pcp_indexer_metadata,
     finish_pcp_indexer_topk,
     prepare_pcp_indexer_queries,
+    run_pcp_indexer_bf16,
     select_pcp_indexer_candidates,
 )
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
@@ -491,6 +492,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
         vllm_config = get_current_vllm_config()
+        self._pcp_indexer_bf16 = (
+            ascend_config.enable_pcp_indexer_sharding
+            and not self.enable_sparse_li_quant
+            and vllm_config.attention_config.indexer_kv_dtype in ("auto", "bf16")
+        )
+        if self._pcp_indexer_bf16 and (not 0 < self.n_head <= 64 or self.head_dim != 128 or self.topk_tokens != 2048):
+            raise ValueError("Native BF16 PCP indexer requires up to 64 heads, head_dim=128 and topk=2048")
         if vllm_version_is("0.34.0"):
             source = self.k_cache.get_kv_cache_spec(vllm_config)
         else:
@@ -1191,7 +1199,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 handles.append(handle)
             kv_cache = tuple(gathered_cache)
 
-        cooperative = getattr(indexer_metadata, "pcp_indexer", None) if self.enable_sparse_li_c8 else None
+        cooperative = (
+            getattr(indexer_metadata, "pcp_indexer", None)
+            if self.enable_sparse_li_c8 or self._pcp_indexer_bf16
+            else None
+        )
         if getattr(indexer_metadata, "topk_selector", None) is not None:
             cooperative = None
         if indexer_metadata.num_actual_tokens > 0 or cooperative is not None:
@@ -1226,6 +1238,14 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if topk_selector is not None:
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
         if cooperative is not None:
+            if self._pcp_indexer_bf16:
+                return run_pcp_indexer_bf16(
+                    q_li.reshape(-1, self.n_head, self.head_dim),
+                    weights,
+                    kv_cache[INDEXER_K_CACHE_SLOT],
+                    cooperative,
+                    self.topk_tokens,
+                )
             assert q_li_scale is not None
             layout = cooperative.metadata
             query, weights, scales = prepare_pcp_indexer_queries(

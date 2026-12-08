@@ -322,45 +322,121 @@ def select_pcp_indexer_candidates(
     )
 
 
-def prepare_pcp_indexer_queries(
-    query: torch.Tensor, weights: torch.Tensor, query_scale: torch.Tensor, metadata: PCPIndexerMetadata
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exchange all selected C8 queries in one fixed-size, root-independent collective."""
+def _exchange_pcp_query_fields(
+    fields: tuple[torch.Tensor, ...], metadata: PCPIndexerMetadata
+) -> tuple[torch.Tensor, ...]:
+    """Exchange the owner's query fields in one fixed-size byte collective."""
     slots = metadata.query_row.numel()
     tokens = metadata.output_source.numel()
-    heads, dim = query.shape[1:]
-    q_bytes, weight_bytes = heads * dim, 2 * heads
-    scales = query_scale.reshape(-1, heads).to(torch.float16)
-    weights = weights.to(torch.float16)
-    if query.shape[0]:
+    widths = tuple(field.shape[1:].numel() * field.element_size() for field in fields)
+    if fields[0].shape[0]:
         row = metadata.query_row.clamp_min(0)
         payload = torch.cat(
-            (
-                query.index_select(0, row).reshape(slots, q_bytes),
-                weights.index_select(0, row).contiguous().view(torch.int8),
-                scales.index_select(0, row).contiguous().view(torch.int8),
+            tuple(
+                field.index_select(0, row).contiguous().view(torch.int8).reshape(slots, width)
+                for field, width in zip(fields, widths)
             ),
             dim=1,
         )
         payload = torch.where(metadata.query_row[:, None] >= 0, payload, 0)
     else:
-        payload = query.new_zeros((slots, q_bytes + 2 * weight_bytes))
-    # Each active slot has exactly one owner. All other ranks contribute zero bytes,
-    # so INT8 SUM preserves the owner's Q and both FP16 fields bit for bit.
+        payload = fields[0].new_zeros((slots, sum(widths)), dtype=torch.int8)
+    # Each active slot has one owner and the other ranks contribute zero bytes.
     shared = get_pcp_group().all_reduce(payload)
-    shared_q, shared_w, shared_s = shared.split((q_bytes, weight_bytes, weight_bytes), dim=1)
 
-    def assemble(local: torch.Tensor, remote: torch.Tensor) -> torch.Tensor:
+    result = []
+    for local, raw in zip(fields, shared.split(widths, dim=1)):
+        remote = raw.contiguous().view(local.dtype).reshape(slots, *local.shape[1:])
         # The source map uses the padded model extent as the base of the shared rows.
         if local.shape[0] < tokens:
             local = torch.cat((local, local.new_zeros((tokens - local.shape[0], *local.shape[1:]))))
-        return torch.cat((local[:tokens], remote)).index_select(0, metadata.query_source)
+        result.append(torch.cat((local[:tokens], remote)).index_select(0, metadata.query_source))
+    return tuple(result)
 
-    return (
-        assemble(query, shared_q.reshape(slots, heads, dim)),
-        assemble(weights, shared_w.contiguous().view(torch.float16)),
-        assemble(scales, shared_s.contiguous().view(torch.float16)),
+
+def prepare_pcp_indexer_queries(
+    query: torch.Tensor, weights: torch.Tensor, query_scale: torch.Tensor, metadata: PCPIndexerMetadata
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exchange C8 queries with FP16 weights and scales."""
+    scales = query_scale.reshape(-1, query.shape[1]).to(torch.float16)
+    query, weights, scales = _exchange_pcp_query_fields((query, weights.to(torch.float16), scales), metadata)
+    return query, weights, scales
+
+
+def run_pcp_indexer_bf16(
+    query: torch.Tensor,
+    weights: torch.Tensor,
+    key_cache: torch.Tensor,
+    inputs: PCPIndexerInputs,
+    topk: int,
+) -> torch.Tensor:
+    """Scan paged shards and re-rank only their candidate union with native BF16 Top-K."""
+    if query.dtype != torch.bfloat16 or key_cache.dtype != torch.bfloat16:
+        raise ValueError("Native BF16 PCP indexer requires BF16 queries and key cache")
+    output_tokens = query.shape[0]
+    metadata = inputs.metadata
+    query, weights = _exchange_pcp_query_fields((query, weights), metadata)
+    indices = DeviceOperator.indexer_select_bf16(
+        query,
+        key_cache,
+        weights,
+        metadata.key_lens.to(torch.int32),
+        topk=topk,
+        query_ends=metadata.query_start_loc[1:].to(torch.int32),
+        block_table=metadata.block_table.to(torch.int32),
     )
+    return _merge_pcp_bf16_candidates(indices, query, weights, key_cache, inputs, output_tokens)
+
+
+def _merge_pcp_bf16_candidates(
+    indices: torch.Tensor,
+    query: torch.Tensor,
+    weights: torch.Tensor,
+    key_cache: torch.Tensor,
+    inputs: PCPIndexerInputs,
+    output_tokens: int,
+) -> torch.Tensor:
+    metadata = inputs.metadata
+    local_ids = indices.index_select(0, metadata.shared_row).squeeze(1)
+    slots, topk = local_ids.shape
+    sentinel = torch.iinfo(torch.int32).max
+    valid = (local_ids >= 0) & (local_ids < metadata.shard_seq_len[:, None])
+    global_ids = torch.where(valid, local_ids + metadata.key_start.to(local_ids.dtype)[:, None], sentinel)
+    group = get_pcp_group()
+    gathered = group.all_gather(global_ids, dim=0)
+    if output_tokens == 0:
+        return indices[:0]
+
+    # One request can occupy at most one local token. Bound the dense workspace
+    # by the local model shape even when the global graph captures many slots.
+    slot_ids = torch.arange(slots, device=indices.device)
+    owned = metadata.query_row >= 0
+    selected = torch.argsort(torch.where(owned, slot_ids, slot_ids + slots))[: min(slots, output_tokens)]
+    candidates = gathered.view(group.world_size, slots, topk).index_select(1, selected)
+    candidates = candidates.transpose(0, 1).reshape(selected.numel(), -1).sort(dim=1).values
+    valid = (candidates != sentinel) & owned.index_select(0, selected)[:, None]
+    lengths = valid.sum(dim=1, dtype=torch.int32)
+    safe_ids = torch.where(valid, candidates, 0).long()
+    tables = inputs.selected_table.index_select(0, selected)
+    pages = torch.where(valid, tables.gather(1, safe_ids // inputs.block_size), 0).long()
+    keys = key_cache[pages, safe_ids % inputs.block_size]
+    rows = metadata.shared_row.index_select(0, selected)
+    # PA_BSND inference returns IDs only. Run the same native operator on the
+    # gathered keys, with padding excluded by lengths and the final ID mask.
+    positions = DeviceOperator.indexer_select_bf16(
+        query.index_select(0, rows).unsqueeze(1),
+        keys,
+        weights.index_select(0, rows).unsqueeze(1),
+        lengths.clamp_min(1),
+        topk=topk,
+    )[:, 0, 0]
+    valid_positions = (positions >= 0) & (positions < lengths[:, None])
+    positions = torch.where(valid_positions, positions, 0).long()
+    merged_ids = torch.where(valid_positions, candidates.gather(1, positions), -1)
+    merged = indices.new_full((slots, 1, topk), -1).index_copy_(0, selected, merged_ids.unsqueeze(1))
+    padding = indices.new_full((1, 1, topk), -1)
+    sources = torch.cat((indices[: inputs.tokens], merged, padding))
+    return sources.index_select(0, metadata.output_source[:output_tokens])
 
 
 def finish_pcp_indexer_topk(topk_indices, topk_scores, metadata: PCPIndexerMetadata, output_tokens: int):

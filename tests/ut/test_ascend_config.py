@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import torch
 from vllm.config import DeviceConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -2767,6 +2768,15 @@ def test_pcp_indexer_opt_in_configuration():
         vc.attention_config.indexer_kv_dtype = "fp8"
         with pytest.raises(ValueError, match="INT8"):
             config._validate_pcp_indexer_sharding(vc)
+        config.enable_sparse_li_c8 = False
+        vc.model_config.dtype = torch.bfloat16
+        with patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=True):
+            for dtype in ("auto", "bf16"):
+                vc.attention_config.indexer_kv_dtype = dtype
+                config._validate_pcp_indexer_sharding(vc)
+            config.enable_indexer_v2_unsharded = "match_sharded"
+            with pytest.raises(ValueError, match="ordinary BF16 indexer"):
+                config._validate_pcp_indexer_sharding(vc)
     for invalid in (
         {"enable_indexer_v2_unsharded": "unknown"},
         {"pcp_indexer_sharding_min_seq_len": -1},

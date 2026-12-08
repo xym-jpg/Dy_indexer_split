@@ -193,6 +193,33 @@ class BaseDeviceAdaptor:
         )
 
     @staticmethod
+    def indexer_select_bf16(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        weights: torch.Tensor,
+        key_lens: torch.Tensor,
+        *,
+        topk: int,
+        query_ends: torch.Tensor | None = None,
+        block_table: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Select native BF16 Top-K from paged requests or a dense candidate union."""
+        paged = block_table is not None
+        indices, _ = torch_npu.npu_lightning_indexer(
+            query=query.contiguous(),
+            key=key,
+            weights=weights.contiguous(),
+            actual_seq_lengths_query=query_ends,
+            actual_seq_lengths_key=key_lens,
+            block_table=block_table,
+            layout_query="TND" if paged else "BSND",
+            layout_key="PA_BSND" if paged else "BSND",
+            sparse_count=topk,
+            sparse_mode=3,
+        )
+        return indices
+
+    @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
         """Return the packed-cache ABI implementation, or use standard caches."""
         return None

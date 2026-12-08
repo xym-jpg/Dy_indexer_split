@@ -975,22 +975,34 @@ def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
 
 
 @pytest.mark.parametrize(
-    "active,c8,cooperative",
-    [(0, True, True), (0, True, False), (0, False, True), (1, True, False), (1, True, True), (1, False, False)],
+    "active,mode,cooperative",
+    [
+        (0, "int8", True),
+        (0, "int8", False),
+        (0, "other", True),
+        (1, "int8", False),
+        (1, "int8", True),
+        (1, "other", False),
+        (0, "bf16", True),
+        (1, "bf16", True),
+        (1, "bf16", False),
+    ],
 )
 @pytest.mark.parametrize("full_scan_v2", [False, True])
 def test_pcp_indexer_forward_routes_empty_helpers_and_ordinary_scans(
-    monkeypatch, active, c8, cooperative, full_scan_v2
+    monkeypatch, active, mode, cooperative, full_scan_v2
 ):
+    c8 = mode == "int8"
     backend = MagicMock()
     backend.enable_sparse_li_c8, backend._sharded_dcp = c8, False
+    backend._pcp_indexer_bf16 = mode == "bf16"
     backend.n_head, backend.head_dim, backend.topk_tokens = 32, 128, 2048
     backend.k_cache.kv_cache = (object(), object())
     backend._select_execution_paths.return_value = (None, False, False)
     hidden = torch.zeros(1, 1)
-    q = torch.zeros(1, 32, 128, dtype=torch.int8)
-    weights = torch.ones(1, 32, dtype=torch.float16)
-    backend._forward_q.return_value = (q, weights, q.shape)
+    q = torch.zeros(1, 32, 128, dtype=torch.int8 if c8 else torch.bfloat16)
+    weights = torch.ones(1, 32, dtype=torch.float16 if c8 else torch.bfloat16)
+    backend._forward_q.return_value = (q, weights if c8 else None, q.shape)
     backend.forward_k.return_value = (None, None, weights)
     backend._gather_cache_inputs.return_value = (None, None, None)
     lengths = torch.tensor([active], dtype=torch.int32)
@@ -1008,19 +1020,24 @@ def test_pcp_indexer_forward_routes_empty_helpers_and_ordinary_scans(
     )
     exchange = Mock(return_value=(q, weights, weights))
     scan = Mock(return_value=(object(), object()))
-    merge, ordinary = Mock(), Mock()
+    merge, ordinary, bf16 = Mock(), Mock(), Mock()
     monkeypatch.setattr(indexer_module, "prepare_pcp_indexer_queries", exchange)
     monkeypatch.setattr(indexer_module, "select_pcp_indexer_candidates", scan)
     monkeypatch.setattr(indexer_module, "finish_pcp_indexer_topk", merge)
+    monkeypatch.setattr(indexer_module, "run_pcp_indexer_bf16", bf16)
     monkeypatch.setattr(indexer_module.DeviceOperator, "indexer_select_post_process", ordinary)
     out = AscendSFAIndexerBackend.forward(backend, hidden, hidden, hidden, meta)
     participates = cooperative and c8
+    participates_bf16 = cooperative and mode == "bf16"
     assert exchange.call_count == scan.call_count == merge.call_count == int(participates)
+    assert bf16.call_count == int(participates_bf16)
     uses_v2 = active > 0 and not participates and c8 and full_scan_v2
     if full_scan_v2:
         assert meta.unsharded_v2.scan.call_count == int(uses_v2)
-    assert ordinary.call_count == int(active > 0 and not participates and not uses_v2)
-    if uses_v2:
+    assert ordinary.call_count == int(active > 0 and not participates and not participates_bf16 and not uses_v2)
+    if participates_bf16:
+        assert out is bf16.return_value
+    elif uses_v2:
         assert out is meta.unsharded_v2.scan.return_value
     else:
         assert out is (merge.return_value if participates else ordinary.return_value if active else None)
