@@ -205,7 +205,8 @@ def test_runner_cache_window_collects_target_and_draft_builders(monkeypatch):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.jit_warmup_registry = registry
 
-    def initialize_cache(self, kv_cache_config, kv_cache_allocation_context):
+    def initialize_cache(self, kv_cache_config, kv_cache_allocation_context, *, is_profiling):
+        assert not is_profiling
         # Both init_attn_backend and draft set_attn execute inside this call.
         build_metadata(target.vllm_config, ["0"])
         build_metadata(draft.vllm_config, ["1"])

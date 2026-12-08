@@ -50,6 +50,7 @@ def _make_runner(*args, **kwargs):
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
+        enable_pcp_indexer_sharding=False,
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
         kvpp_config=SimpleNamespace(size=1),
@@ -1661,7 +1662,8 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         kv_cache_groups=[],
     )
 
-    def _super(self, kv_cache_config, kv_cache_allocation_context=None):
+    def _super(self, kv_cache_config, *, is_profiling, kv_cache_allocation_context=None):
+        assert not is_profiling
         self.kv_cache_config = kv_cache_config
         self.attn_groups = []
         self.block_tables = SimpleNamespace(block_tables=[])
@@ -1707,8 +1709,9 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     assert runner.model_state.pcp_manager is runner.pcp_manager
 
 
-def test_initialize_kv_cache_forwards_allocation_context():
-    """Forward allocation context before preparing KDA state-copy plans."""
+@pytest.mark.parametrize("is_profiling", [False, True])
+def test_initialize_kv_cache_forwards_allocation_context(is_profiling):
+    """Forward allocation context and distinguish profiling from real graph capture."""
     runner = _make_runner()
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.vllm_config = SimpleNamespace(
@@ -1756,11 +1759,14 @@ def test_initialize_kv_cache_forwards_allocation_context():
             return_value="kvpp",
         ),
     ):
-        runner.initialize_kv_cache(kv_cache_config, kv_cache_allocation_context=allocation_context)
+        runner.initialize_kv_cache(
+            kv_cache_config, kv_cache_allocation_context=allocation_context, is_profiling=is_profiling
+        )
 
     prepare_kda.assert_called_once_with(runner.compilation_config.static_forward_context, 8)
     assert called is True
     assert captured_kwargs["kv_cache_allocation_context"] is allocation_context
+    assert captured_kwargs["is_profiling"] is is_profiling
 
 
 @pytest.mark.parametrize("moe_type", [MoECommType.MC2, MoECommType.FUSED_MC2])

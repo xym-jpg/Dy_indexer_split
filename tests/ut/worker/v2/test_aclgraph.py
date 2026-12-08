@@ -6,18 +6,91 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from vllm_ascend import ascend_forward_context as afc
+from vllm_ascend.attention.context_parallel.pcp_indexer import plan_pcp_indexer_step
 from vllm_ascend.device.hardware_profile import MoECommPolicy
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.worker.v2.aclgraph_utils import MixedIndexerDescriptor, ModelAclGraphManager, PCPIndexerAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
     CudaGraphManager,
     SpeculatorCudaGraphManager,
 )
+
+
+@pytest.mark.parametrize("profile_limit", [None, 1, 2])
+@pytest.mark.parametrize("global_limit", [1, 16])
+def test_pcp_indexer_capture_slot_sizes_and_replay_current_plan(monkeypatch, profile_limit, global_limit):
+    full = CUDAGraphMode.FULL
+    normal = [BatchExecutionDescriptor(full, size, size, 1) for size in (8, 4, 2, 1)]
+    pcp = SimpleNamespace(
+        capture_indexer_slots=0,
+        get_global_graph_num_reqs=lambda desc: min(global_limit, desc.num_reqs * 2),
+    )
+    state = SimpleNamespace(pcp_context=SimpleNamespace(indexer_plan=None))
+    captures = {}
+
+    def init(manager):
+        manager._capture_descs = {full: normal}
+        manager._candidates = {(d.num_tokens, 0): [d] for d in normal}
+        manager._max_full_descs_to_capture = profile_limit
+        manager.model_runner = SimpleNamespace(model_state=state)
+
+    def capture(*, progress_bar_desc):
+        for desc in manager._capture_descs[full]:
+            assert desc not in captures
+            assert getattr(desc, "indexer_slots", 0) == pcp.capture_indexer_slots
+            captures[desc] = object()
+
+    monkeypatch.setattr(ModelAclGraphManager, "__init__", init)
+    monkeypatch.setattr(ModelAclGraphManager, "run_fullgraph", lambda self, desc: captures[desc])
+    manager = PCPIndexerAclGraphManager()
+    manager.configure_indexer_graphs(pcp)
+    widths = [(16, 2), (8, 2), (4, 2), (2,)] if global_limit == 16 else [(1,)] * 4
+    variants = []
+    for desc, slots in zip(normal, widths):
+        variants.extend(manager.mixed_descriptors[desc, s] for s in slots)
+        variants.append(desc)
+    assert len(set(variants)) == len(variants)
+    assert manager._capture_descs[full] == variants
+    manager.configure_indexer_graphs(pcp)
+    assert manager._capture_descs[full] == variants
+    manager._capture_variants(capture, pcp, "test capture")
+    assert set(captures) == set(variants[:profile_limit])
+    assert isinstance(next(iter(captures)), MixedIndexerDescriptor)
+    assert manager._capture_descs[full] == variants
+    assert pcp.capture_indexer_slots == 0
+    if profile_limit is None:
+        for desc, slots in zip(normal, widths):
+            assert manager._candidates[desc.num_tokens, 0] == [desc]
+            for count in (0, 1, min(3, slots[0]), slots[0], slots[-1], 0):
+                width = slots[-1] if count <= slots[-1] else slots[0]
+                lengths = [262144] * count + [2048] * (slots[0] - count)
+                batch = SimpleNamespace(
+                    num_reqs=len(lengths),
+                    num_scheduled_tokens=np.ones(len(lengths), dtype=int),
+                    num_computed_tokens_np=np.array(lengths) - 1,
+                    is_prefilling_np=np.zeros(len(lengths), dtype=bool),
+                )
+                state.pcp_context.indexer_plan = plan_pcp_indexer_step(
+                    batch, 131073, 2, graph_capacity=pcp.get_global_graph_num_reqs(desc)
+                )
+                expected = manager.mixed_descriptors[desc, width] if count else desc
+                assert manager.run_fullgraph(desc) is captures[expected]
+
+    def fail_capture(*, progress_bar_desc):
+        raise RuntimeError("capture failed")
+
+    with pytest.raises(RuntimeError, match="capture failed"):
+        manager._capture_variants(fail_capture, pcp, "test failure")
+    assert manager._capture_descs[full] == variants
+    assert pcp.capture_indexer_slots == 0
 
 
 def _parent_init(

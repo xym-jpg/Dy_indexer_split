@@ -772,6 +772,11 @@ class AscendConfig:
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
+    enable_pcp_indexer_sharding: bool = False
+    enable_indexer_v2_unsharded: bool | Literal["match_sharded"] = False
+    # Accept the optimized backend spelling used by existing experiment configs.
+    pcp_indexer_merge_backend: Literal["triton_merge"] = "triton_merge"
+    pcp_indexer_sharding_min_seq_len: int = Field(default=128 * 1024 + 1, ge=0)
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the
@@ -1149,6 +1154,10 @@ class AscendConfig:
             self._sparse_li_c4_layer_names,
         ) = self._parse_sparse_li_layers_from_quant_config(quant_config, ("W8A8_MXFP8",))
         self._sparse_li_layer_filter_enabled = self._has_sparse_li_layer_config(quant_config)
+        if self.enable_pcp_indexer_sharding:
+            self._validate_pcp_indexer_sharding(vc)
+        elif self.enable_indexer_v2_unsharded:
+            self._validate_v2_indexer_decode(vc)
         # vLLM #60517 removed the torch.compile-based sequence-parallelism pass
         # (and `PassConfig.enable_sp`).
 
@@ -1538,6 +1547,41 @@ class AscendConfig:
 
         ids = {extract_layer_index(normalized_layer_name)}
         return any(layer_id in layer_ids for layer_id in ids)
+
+    def _validate_pcp_indexer_sharding(self, vc: VllmConfig) -> None:
+        from vllm.triton_utils import HAS_TRITON
+
+        parallel = vc.parallel_config
+        if (
+            parallel.prefill_context_parallel_size <= 1
+            or parallel.decode_context_parallel_size != 1
+            or not parallel.pcp_shard_decode_requests
+        ):
+            raise ValueError("PCP indexer sharding requires PCP > 1, DCP = 1 and pcp_shard_decode_requests")
+        if not HAS_TRITON:
+            raise ValueError("PCP indexer sharding requires Triton")
+        self._validate_v2_indexer_decode(vc)
+
+    def _validate_v2_indexer_decode(self, vc: VllmConfig) -> None:
+        from vllm.config import CUDAGraphMode
+
+        if vc.parallel_config.decode_context_parallel_size != 1:
+            raise ValueError("The ordinary V2 full scan requires DCP = 1")
+        if (
+            not self.enable_sparse_li_c8
+            or vc.attention_config.indexer_kv_dtype != "int8"
+            or not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        ):
+            raise ValueError("The V2 decode indexer requires A3 INT8 SFA indexer layers")
+        if self._sparse_li_layer_filter_enabled and not self._sparse_li_c8_layer_ids:
+            raise ValueError("No C8 indexer layers in the checkpoint quantization description")
+        if vc.speculative_config is not None or self.sparse_kv_offload_config.enabled:
+            raise ValueError("The V2 decode indexer is incompatible with speculative decoding and sparse KV offload")
+        if not vc.model_config.enforce_eager and vc.compilation_config.cudagraph_mode not in (
+            CUDAGraphMode.NONE,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+        ):
+            raise ValueError("The V2 decode indexer supports eager execution and FULL_DECODE_ONLY")
 
     def is_sparse_li_c8_layer(self, layer_name: str | None) -> bool:
         return self._is_sparse_li_layer(

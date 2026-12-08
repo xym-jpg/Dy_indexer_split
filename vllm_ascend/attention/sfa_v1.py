@@ -2288,7 +2288,11 @@ class AscendSFAImpl(MLAAttentionImpl):
                 k_hidden_states,
                 indexer_attn_metadata,
                 compute_topk=not self.skip_topk
-                and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
+                and (
+                    has_local_query
+                    or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None
+                    or getattr(indexer_attn_metadata, "pcp_indexer", None) is not None
+                ),
             )
             # Release pending indexer receive buffers after their consumer.
             k_hidden_states = None

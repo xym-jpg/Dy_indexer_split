@@ -36,6 +36,15 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_cp_max_num_reqs,
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.context_parallel.pcp_indexer import (
+    SFA_INDEXER_KERNEL_BLOCK_SIZE,
+    PCPIndexerInputs,
+    UnshardedIndexerV2Inputs,
+    build_pcp_indexer_metadata,
+    finish_pcp_indexer_topk,
+    prepare_pcp_indexer_queries,
+    select_pcp_indexer_candidates,
+)
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
     as_byte_view,
@@ -237,6 +246,8 @@ class AscendSFAIndexerMetadata:
     # The selector receives ``(q_li, weights, indexer, metadata, q_li_scale)``;
     # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
     topk_selector: Any | None = None
+    pcp_indexer: PCPIndexerInputs | None = None
+    unsharded_v2: UnshardedIndexerV2Inputs | None = None
     local_visible_lengths: torch.Tensor | None = None
     # Shared verbatim by the A5 metadata producer and QLI consumer.
     qli_dcp_args: dict[str, Any] | None = None
@@ -426,7 +437,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        return [128]
+        return [SFA_INDEXER_KERNEL_BLOCK_SIZE]
 
     # ---- model-side impl interface (per-layer instance) ----
 
@@ -461,6 +472,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.c8_k_scale_cache_dtype = torch.float32
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
+
+        ascend_config = get_ascend_config()
+        if self.enable_sparse_li_c8 and (
+            ascend_config.enable_pcp_indexer_sharding or ascend_config.enable_indexer_v2_unsharded
+        ):
+            if (
+                self.c8_k_cache_dtype != torch.int8
+                or self.n_head not in (32, 64)
+                or self.head_dim != 128
+                or self.topk_tokens != 2048
+            ):
+                raise ValueError("The V2 decode indexer requires INT8, 32 or 64 heads, head_dim=128 and topk=2048")
 
         self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c4:
@@ -1168,7 +1191,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 handles.append(handle)
             kv_cache = tuple(gathered_cache)
 
-        if indexer_metadata.num_actual_tokens > 0:
+        cooperative = getattr(indexer_metadata, "pcp_indexer", None) if self.enable_sparse_li_c8 else None
+        if getattr(indexer_metadata, "topk_selector", None) is not None:
+            cooperative = None
+        if indexer_metadata.num_actual_tokens > 0 or cooperative is not None:
             assert self.wk_weights_proj is not None
             assert self.wq_b is not None
             assert indexer_metadata.actual_seq_lengths_query is not None
@@ -1193,12 +1219,39 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         for handle in handles:
             if handle is not None:
                 handle.wait()
-        if indexer_metadata.num_actual_tokens == 0:
+        if indexer_metadata.num_actual_tokens == 0 and cooperative is None:
             return None
 
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
+        if cooperative is not None:
+            assert q_li_scale is not None
+            layout = cooperative.metadata
+            query, weights, scales = prepare_pcp_indexer_queries(
+                q_li.reshape(-1, self.n_head, self.head_dim), weights, q_li_scale, layout
+            )
+            ids, scores = select_pcp_indexer_candidates(
+                query,
+                weights,
+                scales,
+                kv_cache[INDEXER_K_CACHE_SLOT],
+                kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                layout,
+                self.topk_tokens,
+            )
+            return finish_pcp_indexer_topk(ids, scores, layout, hidden_states.shape[0])
+        unsharded_v2 = getattr(indexer_metadata, "unsharded_v2", None)
+        if self.enable_sparse_li_c8 and unsharded_v2 is not None:
+            assert q_li_scale is not None
+            return unsharded_v2.scan(
+                q_li.reshape(-1, self.n_head, self.head_dim),
+                weights,
+                q_li_scale,
+                kv_cache[INDEXER_K_CACHE_SLOT],
+                kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                self.topk_tokens,
+            )
         if self._sharded_dcp and indexer_metadata.kv_gather_block_ids is None:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 
@@ -1368,6 +1421,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self._dcp_block_table_buffers: dict[object, torch.Tensor] = {}
         self._dcp_slot_mapping_buffers: dict[object, torch.Tensor] = {}
         self._sharded_seq_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._pcp_indexer_graph_buffers: dict = {}
+        self.unsharded_v2_mode = get_ascend_config().enable_indexer_v2_unsharded
         self._pcp_indexer_slot_mapping_buffers: dict[object, torch.Tensor] = {}
         self._lim_token_masks: dict[object, CpuGpuBuffer] = {}
         self._cache_scatter_indices_buffers: dict[object, torch.Tensor] = {}
@@ -1728,6 +1783,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             **kwargs,
         )
 
+    def build_for_cudagraph_capture(
+        self, common_attn_metadata: CommonAttentionMetadata, **kwargs
+    ) -> AscendSFAIndexerMetadata:
+        # The dummy requests can carry prefill flags. The one-token descriptor
+        # determines which ordinary scan must be recorded in a decode graph.
+        return self.build(0, common_attn_metadata, for_decode_capture=True, **kwargs)
+
     def build_for_graph_capture(
         self,
         common_attn_metadata: CommonAttentionMetadata,
@@ -1741,6 +1803,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             # them into the per-step storage used by runtime drafting.
             use_cached_rope=True,
             copy_rope=True,
+            for_decode_capture=True,
             **kwargs,
         )
 
@@ -1942,7 +2005,35 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 ),
             )
 
+        pcp_indexer = None
+        if is_pcp_sharded and getattr(pcp_context, "indexer_plan", None) is not None:
+            pcp_indexer = build_pcp_indexer_metadata(
+                common_attn_metadata,
+                pcp_context,
+                kwargs["pcp_cache_group_idx"],
+                block_size,
+                self._pcp_indexer_graph_buffers,
+            )
+        unsharded_v2 = None
+        if (
+            self.unsharded_v2_mode
+            and pcp_indexer is None
+            and num_reqs > 0
+            and common_attn_metadata.max_query_len == 1
+            and (
+                kwargs.get("for_decode_capture", False)
+                or (
+                    common_attn_metadata.is_prefilling is not None
+                    and not common_attn_metadata.is_prefilling[:num_reqs].any()
+                )
+            )
+        ):
+            unsharded_v2 = UnshardedIndexerV2Inputs(
+                query_start_loc, seq_lens, block_table, num_input_tokens, self.unsharded_v2_mode == "match_sharded"
+            )
         metadata = AscendSFAIndexerMetadata(
+            pcp_indexer=pcp_indexer,
+            unsharded_v2=unsharded_v2,
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             slot_mapping=slot_mapping,
             seq_lens=seq_lens,
@@ -2020,5 +2111,7 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         physical += nonnegative % self.kernel_block_size
         slots.copy_(torch.where(logical >= 0, physical, -1))
         metadata.block_table = table
+        if metadata.unsharded_v2 is not None:
+            metadata.unsharded_v2.block_table = table
         metadata.slot_mapping = slots
         return metadata

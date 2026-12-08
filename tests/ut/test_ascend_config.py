@@ -2725,3 +2725,52 @@ class TestEngramSharedMemoryDefaults(TestBase):
         config.engram_config = None
         AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig()).derive_and_validate(config)
         self.assertIsNone(config.engram_config)
+
+
+def test_pcp_indexer_opt_in_configuration():
+    import pytest
+
+    defaults = {"sparse_kv_offload_config": SimpleNamespace(enabled=False)}
+    config = AscendConfig(**defaults, enable_pcp_indexer_sharding=True, pcp_indexer_merge_backend="triton_merge")
+    config.enable_sparse_li_c8 = True
+    assert config.enable_indexer_v2_unsharded is False
+    assert config.pcp_indexer_sharding_min_seq_len == 131073
+    vc = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=8, decode_context_parallel_size=1, pcp_shard_decode_requests=True
+        ),
+        attention_config=SimpleNamespace(indexer_kv_dtype="int8"),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        model_config=SimpleNamespace(enforce_eager=False),
+        speculative_config=None,
+    )
+    with (
+        patch("vllm.triton_utils.HAS_TRITON", True),
+        patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=SimpleNamespace(supports=lambda capability: True),
+        ),
+    ):
+        config._validate_pcp_indexer_sharding(vc)
+        vc.parallel_config.pcp_shard_decode_requests = False
+        with pytest.raises(ValueError, match="pcp_shard_decode_requests"):
+            config._validate_pcp_indexer_sharding(vc)
+        # Independent full-scan controls also work without a PCP group.
+        vc.parallel_config.prefill_context_parallel_size = 1
+        for mode in (True, "match_sharded"):
+            control = AscendConfig(**defaults, enable_indexer_v2_unsharded=mode)
+            control.enable_sparse_li_c8 = True
+            control._validate_v2_indexer_decode(vc)
+            assert control.enable_indexer_v2_unsharded == mode
+        vc.parallel_config.prefill_context_parallel_size = 8
+        vc.parallel_config.pcp_shard_decode_requests = True
+        vc.attention_config.indexer_kv_dtype = "fp8"
+        with pytest.raises(ValueError, match="INT8"):
+            config._validate_pcp_indexer_sharding(vc)
+    for invalid in (
+        {"enable_indexer_v2_unsharded": "unknown"},
+        {"pcp_indexer_sharding_min_seq_len": -1},
+        {"pcp_indexer_merge_backend": "torch"},
+    ):
+        with pytest.raises(ValueError):
+            AscendConfig(**defaults, **invalid)
